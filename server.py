@@ -13,22 +13,26 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
-JSON_FILE = BASE_DIR / "gel-des-avoirs.json"
-OLD_JSON_FILE = BASE_DIR / "gel-des-avoirs.json.old"
+DATA_DIR = BASE_DIR / "data"
+JSON_FILE = DATA_DIR / "gel-des-avoirs.json"
+OLD_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.old"
+TMP_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.tmp"
 CONFIG_FILE = BASE_DIR / "config.json"
 
 DEFAULT_DOWNLOAD_URL = (
     "https://gels-avoirs.dgtresor.gouv.fr/ApiPublic/api/v1/publication/"
     "derniere-publication-fichier-json"
 )
+DEFAULT_PORT = 8080
+
 DEFAULT_CONFIG = {
     "update_time": "06:30",
     "timeout_seconds": 30,
     "download_url": DEFAULT_DOWNLOAD_URL,
+    "port": DEFAULT_PORT,
 }
 
-HOST = "127.0.0.1"
-PORT = 8080
+HOST = "0.0.0.0"
 
 MOIS_FR = {
     1: "janvier",
@@ -44,6 +48,17 @@ MOIS_FR = {
     11: "novembre",
     12: "décembre",
 }
+
+
+def parse_port(value) -> int:
+    try:
+        port = int(value)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    print(f"[Config] Port invalide '{value}', repli sur {DEFAULT_PORT}.")
+    return DEFAULT_PORT
 
 
 def load_or_create_config(path: Path) -> dict:
@@ -72,6 +87,7 @@ def load_or_create_config(path: Path) -> dict:
                 cfg["timeout_seconds"] = timeout_val
         except (TypeError, ValueError):
             pass
+        cfg["port"] = parse_port(raw.get("port", DEFAULT_PORT))
     return cfg
 
 
@@ -651,19 +667,19 @@ def perform_update_check(shared_state: SharedState, download_url: str, timeout_s
         )
         return
 
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     new_state = build_state_from_data(data)
-    tmp_file = BASE_DIR / "gel-des-avoirs.json.tmp"
-    tmp_file.write_bytes(payload)
+    TMP_JSON_FILE.write_bytes(payload)
 
     if JSON_FILE.exists():
         if OLD_JSON_FILE.exists():
             OLD_JSON_FILE.unlink()
         JSON_FILE.replace(OLD_JSON_FILE)
 
-    tmp_file.replace(JSON_FILE)
+    TMP_JSON_FILE.replace(JSON_FILE)
     shared_state.replace_state(new_state)
     print(
-        f"[MAJ] Nouveau fichier installé ({new_raw_date}). "
+        f"[MAJ] Nouveau fichier installé dans {JSON_FILE} ({new_raw_date}). "
         f"Ancien fichier archivé sous {OLD_JSON_FILE.name}."
     )
 
@@ -702,11 +718,13 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
 
 
 def main():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    cfg = load_or_create_config(CONFIG_FILE)
+    port = int(cfg["port"])
+
     initial_state = load_state_from_file(JSON_FILE)
     shared_state = SharedState(initial_state)
     GelHandler.shared_state = shared_state
-
-    load_or_create_config(CONFIG_FILE)
 
     stop_event = threading.Event()
     worker = threading.Thread(
@@ -717,8 +735,8 @@ def main():
     )
     worker.start()
 
-    server = ThreadingHTTPServer((HOST, PORT), GelHandler)
-    print(f"Serveur démarré sur http://{HOST}:{PORT} (fichier : {JSON_FILE.name})")
+    server = ThreadingHTTPServer((HOST, port), GelHandler)
+    print(f"Serveur démarré sur http://{HOST}:{port} (fichier : {JSON_FILE})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -730,4 +748,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    

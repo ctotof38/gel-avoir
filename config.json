@@ -1,5 +1,5 @@
 {
-  "update_time": "06:38",
+  "update_time": "06:44",
   "timeout_seconds": 30,
   "port": 8080,
   "download_url": "https://gels-avoirs.dgtresor.gouv.fr/ApiPublic/api/v1/publication/derniere-publication-fichier-json"
