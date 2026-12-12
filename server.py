@@ -2,6 +2,7 @@
 
 import html
 import json
+import mimetypes
 import re
 import socket
 import threading
@@ -14,6 +15,8 @@ from urllib.parse import parse_qs, quote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
+IMAGES_DIR = BASE_DIR / "images"
+CSS_FILE = BASE_DIR / "style.css"
 JSON_FILE = DATA_DIR / "gel-des-avoirs.json"
 OLD_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.old"
 TMP_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.tmp"
@@ -31,6 +34,104 @@ DEFAULT_CONFIG = {
     "port": DEFAULT_PORT,
 }
 
+DEFAULT_CSS = """body {
+    font-family: system-ui, sans-serif;
+    background-color: #f7f3eb;
+    color: #1f1f1f;
+    max-width: 1120px;
+    margin: 0 auto 2rem auto;
+    padding: 0 1rem 1rem 1rem;
+}
+
+.banner {
+    width: 100%;
+    height: 100px;
+    object-fit: cover;
+    display: block;
+    margin-bottom: 1.25rem;
+}
+
+.alert-failed {
+    color: #9b1c1c;
+    background: #fdf2f2;
+    border: 1px solid #f8b4b4;
+    padding: 0.45rem 0.75rem;
+    border-radius: 4px;
+    margin-bottom: 1rem;
+}
+
+.meta {
+    color: #555;
+    margin-bottom: 1.5rem;
+}
+
+form {
+    margin-bottom: 1.5rem;
+    display: flex;
+    gap: 0.5rem;
+}
+
+input[type="text"] {
+    flex: 1;
+    padding: 0.5rem;
+    font-size: 1rem;
+    background: #fffdf9;
+    border: 1px solid #c5bcae;
+    border-radius: 4px;
+}
+
+button, .btn {
+    display: inline-block;
+    padding: 0.45rem 0.9rem;
+    font-size: 0.95rem;
+    cursor: pointer;
+    text-decoration: none;
+    border: 1px solid #888;
+    background: #efeae0;
+    color: #111;
+    border-radius: 4px;
+}
+
+button:hover, .btn:hover {
+    background: #e4ddd0;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 1rem;
+    background: #fffdf9;
+}
+
+th, td {
+    border: 1px solid #d4ccc0;
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+    vertical-align: top;
+    white-space: pre-line;
+}
+
+th {
+    background: #efeae0;
+    width: 22%;
+}
+
+thead th {
+    width: auto;
+}
+
+.toolbar {
+    margin-bottom: 1rem;
+}
+
+.no-result {
+    padding: 1rem;
+    border: 1px solid #d4ccc0;
+    background: #fffdf9;
+    border-radius: 4px;
+}
+"""
+
 HOST = "0.0.0.0"
 
 MOIS_FR = {
@@ -47,6 +148,11 @@ MOIS_FR = {
     11: "novembre",
     12: "décembre",
 }
+
+
+def ensure_default_css(path: Path) -> None:
+    if not path.exists():
+        path.write_text(DEFAULT_CSS, encoding="utf-8")
 
 
 def parse_port(value) -> int:
@@ -418,24 +524,6 @@ def build_no_result_pdf(query: str, date_pub_pdf: str, now: datetime) -> tuple[b
     return bytes(pdf), filename
 
 
-def page_styles() -> str:
-    return """
-        body { font-family: system-ui, sans-serif; max-width: 1120px; margin: 2rem auto; padding: 0 1rem; }
-        .alert-failed { color: #9b1c1c; background: #fdf2f2; border: 1px solid #f8b4b4; padding: 0.45rem 0.75rem; border-radius: 4px; margin-bottom: 1rem; }
-        .meta { color: #555; margin-bottom: 1.5rem; }
-        form { margin-bottom: 1.5rem; display: flex; gap: 0.5rem; }
-        input[type="text"] { flex: 1; padding: 0.5rem; font-size: 1rem; }
-        button, .btn { display: inline-block; padding: 0.45rem 0.9rem; font-size: 0.95rem; cursor: pointer; text-decoration: none; border: 1px solid #888; background: #f4f4f4; color: #111; border-radius: 4px; }
-        button:hover, .btn:hover { background: #e8e8e8; }
-        table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
-        th, td { border: 1px solid #ccc; padding: 0.5rem 0.75rem; text-align: left; vertical-align: top; white-space: pre-line; }
-        th { background: #f4f4f4; width: 22%; }
-        thead th { width: auto; }
-        .toolbar { margin-bottom: 1rem; }
-        .no-result { padding: 1rem; border: 1px solid #ddd; background: #fafafa; border-radius: 4px; }
-    """
-
-
 def render_header_block(date_lisible: str, last_failed_attempt: str | None) -> str:
     esc_date = html.escape(date_lisible)
     failed_line = ""
@@ -445,6 +533,7 @@ def render_header_block(date_lisible: str, last_failed_attempt: str | None) -> s
             f"<strong>{html.escape(last_failed_attempt)}</strong></div>"
         )
     return f"""
+    <img class="banner" src="/images/bandeau.jpg" alt="Surface gelée avec pièces de monnaie">
     <h1>gel des avoirs</h1>
     {failed_line}
     <div class="meta">Dernière mise à jour : <strong>{esc_date}</strong></div>
@@ -512,7 +601,7 @@ def render_search_page(
 <head>
     <meta charset="utf-8">
     <title>Gel des avoirs</title>
-    <style>{page_styles()}</style>
+    <link rel="stylesheet" href="/style.css">
 </head>
 <body>
     {header_block}
@@ -571,7 +660,7 @@ def render_detail_page(
 <head>
     <meta charset="utf-8">
     <title>Détail #{esc_id} - Gel des avoirs</title>
-    <style>{page_styles()}</style>
+    <link rel="stylesheet" href="/style.css">
 </head>
 <body>
     {header_block}
@@ -618,10 +707,48 @@ class SharedState:
 class GelHandler(BaseHTTPRequestHandler):
     shared_state: SharedState = None
 
+    def _send_file(self, file_path: Path, forced_content_type: str | None = None) -> None:
+        try:
+            resolved_root = BASE_DIR.resolve()
+            resolved_target = file_path.resolve()
+            resolved_target.relative_to(resolved_root)
+        except ValueError:
+            self.send_response(403)
+            self.end_headers()
+            self.wfile.write(b"Forbidden")
+            return
+
+        if not resolved_target.is_file():
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
+            return
+
+        content = resolved_target.read_bytes()
+        content_type = forced_content_type
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(resolved_target.name)
+            content_type = guessed or "application/octet-stream"
+
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         snap = self.shared_state.get_snapshot()
+
+        if parsed.path == "/style.css":
+            self._send_file(CSS_FILE, forced_content_type="text/css; charset=utf-8")
+            return
+
+        if parsed.path.startswith("/images/"):
+            rel_img = parsed.path.removeprefix("/images/")
+            self._send_file(IMAGES_DIR / rel_img)
+            return
 
         if parsed.path == "/pdf":
             query = params.get("q", [""])[0].strip()
@@ -772,6 +899,9 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
 
 def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_default_css(CSS_FILE)
+
     cfg = load_or_create_config(CONFIG_FILE)
     port = int(cfg["port"])
 

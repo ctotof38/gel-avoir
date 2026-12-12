@@ -1,0 +1,96 @@
+body {
+    font-family: system-ui, sans-serif;
+    background-color: #f7f3eb;
+    color: #1f1f1f;
+    max-width: 1120px;
+    margin: 0 auto 2rem auto;
+    padding: 0 1rem 1rem 1rem;
+}
+
+.banner {
+    width: 100%;
+    height: 100px;
+    object-fit: cover;
+    display: block;
+    margin-bottom: 1.25rem;
+}
+
+.alert-failed {
+    color: #9b1c1c;
+    background: #fdf2f2;
+    border: 1px solid #f8b4b4;
+    padding: 0.45rem 0.75rem;
+    border-radius: 4px;
+    margin-bottom: 1rem;
+}
+
+.meta {
+    color: #555;
+    margin-bottom: 1.5rem;
+}
+
+form {
+    margin-bottom: 1.5rem;
+    display: flex;
+    gap: 0.5rem;
+}
+
+input[type="text"] {
+    flex: 1;
+    padding: 0.5rem;
+    font-size: 1rem;
+    background: #fffdf9;
+    border: 1px solid #c5bcae;
+    border-radius: 4px;
+}
+
+button, .btn {
+    display: inline-block;
+    padding: 0.45rem 0.9rem;
+    font-size: 0.95rem;
+    cursor: pointer;
+    text-decoration: none;
+    border: 1px solid #888;
+    background: #efeae0;
+    color: #111;
+    border-radius: 4px;
+}
+
+button:hover, .btn:hover {
+    background: #e4ddd0;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 1rem;
+    background: #fffdf9;
+}
+
+th, td {
+    border: 1px solid #d4ccc0;
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+    vertical-align: top;
+    white-space: pre-line;
+}
+
+th {
+    background: #efeae0;
+    width: 22%;
+}
+
+thead th {
+    width: auto;
+}
+
+.toolbar {
+    margin-bottom: 1rem;
+}
+
+.no-result {
+    padding: 1rem;
+    border: 1px solid #d4ccc0;
+    background: #fffdf9;
+    border-radius: 4px;
+}
