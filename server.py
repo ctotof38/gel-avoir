@@ -2,6 +2,7 @@
 
 import html
 import json
+import re
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,6 +35,16 @@ def format_date_fr(date_str: str) -> str:
         dt = datetime.fromisoformat(date_str)
         mois = MOIS_FR.get(dt.month, str(dt.month))
         return f"{dt.day} {mois} {dt.year} à {dt.strftime('%H:%M:%S')}"
+    except ValueError:
+        return date_str
+
+
+def format_date_pdf(date_str: str) -> str:
+    if not date_str:
+        return "Date inconnue"
+    try:
+        dt = datetime.fromisoformat(date_str)
+        return dt.strftime("%d/%m/%Y à %Hh%M")
     except ValueError:
         return date_str
 
@@ -72,13 +83,14 @@ def format_detail_value(type_champ: str, val: dict) -> str:
     return " | ".join(parts)
 
 
-def load_registre(path: Path) -> tuple[str, list[dict], dict]:
+def load_registre(path: Path) -> tuple[str, str, list[dict], dict]:
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
     publications = data.get("Publications", {})
     raw_date = publications.get("DatePublication", "")
     date_lisible = format_date_fr(raw_date)
+    date_pub_pdf = format_date_pdf(raw_date)
     details = publications.get("PublicationDetail", [])
 
     items = []
@@ -136,7 +148,7 @@ def load_registre(path: Path) -> tuple[str, list[dict], dict]:
         if id_registre:
             items_by_id[id_registre] = record
 
-    return date_lisible, items, items_by_id
+    return date_lisible, date_pub_pdf, items, items_by_id
 
 
 def search_items(items: list[dict], query: str) -> list[dict]:
@@ -164,6 +176,91 @@ def search_items(items: list[dict], query: str) -> list[dict]:
     return results
 
 
+def sanitize_filename_term(term: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', " ", term).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or "recherche"
+
+
+def pdf_escape_winansi(text: str) -> bytes:
+    raw = text.encode("cp1252", errors="replace")
+    out = bytearray()
+    for b in raw:
+        if b in (0x28, 0x29, 0x5C):  # (, ), \
+            out.append(0x5C)
+        out.append(b)
+    return bytes(out)
+
+
+def build_no_result_pdf(query: str, date_pub_pdf: str, now: datetime) -> tuple[bytes, str]:
+    date_dl_str = now.strftime("%d/%m/%Y à %Hh%M")
+    file_ts = now.strftime("%Y_%m_%d-%Hh%M")
+    safe_term = sanitize_filename_term(query)
+    filename = f"Registrenationaldesgels-{safe_term} {file_ts}.pdf"
+
+    lines = [
+        ("F1", 10, 72, 730, f"Date de téléchargement: {date_dl_str}"),
+        ("F1", 10, 72, 714, f"Date de la publication: {date_pub_pdf}"),
+        ("F2", 14, 72, 682, "Registre national des gels"),
+        ("F1", 11, 72, 660, f"liste filtrée sur les termes : {query.strip()}"),
+        ("F1", 11, 72, 632, "Aucun résultat ne correspond à ce critère de recherche"),
+    ]
+
+    stream_parts = [b"BT\n"]
+    for font, size, x, y, txt in lines:
+        esc = pdf_escape_winansi(txt)
+        stream_parts.append(
+            f"/{font} {size} Tf 1 0 0 1 {x} {y} Tm (".encode("ascii") + esc + b") Tj\n"
+        )
+    stream_parts.append(b"ET\n")
+    content_stream = b"".join(stream_parts)
+
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> "
+            b"/Contents 6 0 R >>"
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+        (
+            f"<< /Length {len(content_stream)} >>\nstream\n".encode("ascii")
+            + content_stream
+            + b"endstream"
+        ),
+        (
+            b"<< /Creator (Aspose.Words for .NET 14.1.0.0) "
+            b"/Producer (Aspose.Words for .NET 14.1.0.0) >>"
+        ),
+    ]
+
+    pdf = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+
+    for idx, obj_body in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        pdf.extend(obj_body)
+        pdf.extend(b"\nendobj\n")
+
+    xref_offset = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    pdf.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R /Info 7 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
+    )
+
+    return bytes(pdf), filename
+
+
 def page_styles() -> str:
     return """
         body { font-family: system-ui, sans-serif; max-width: 1120px; margin: 2rem auto; padding: 0 1rem; }
@@ -177,6 +274,7 @@ def page_styles() -> str:
         th { background: #f4f4f4; width: 22%; }
         thead th { width: auto; }
         .toolbar { margin-bottom: 1rem; }
+        .no-result { padding: 1rem; border: 1px solid #ddd; background: #fafafa; border-radius: 4px; }
     """
 
 
@@ -200,10 +298,16 @@ def render_search_page(date_lisible: str, query: str, results: list[dict], searc
             "</tr>"
         )
 
-    if not searched:
+    if not searched or not query.strip():
         result_section = "<p>Saisissez un terme dans le formulaire ci-dessus pour lancer une recherche.</p>"
     elif not results:
-        result_section = f"<p>Aucun résultat trouvé pour « <strong>{esc_query}</strong> ».</p>"
+        pdf_url = f"/pdf?q={encoded_q}"
+        result_section = f"""
+        <div class="no-result">
+            <p>Aucun résultat trouvé pour « <strong>{esc_query}</strong> ».</p>
+            <p><a class="btn" href="{html.escape(pdf_url)}">Télécharger l'attestation PDF</a></p>
+        </div>
+        """
     else:
         result_section = f"""
         <p><strong>{len(results)}</strong> résultat(s) pour « <strong>{esc_query}</strong> » :</p>
@@ -228,11 +332,11 @@ def render_search_page(date_lisible: str, query: str, results: list[dict], searc
 <html lang="fr">
 <head>
     <meta charset="utf-8">
-    <title>Gel des avoirs</title>
+    <title>Gel des avoir</title>
     <style>{page_styles()}</style>
 </head>
 <body>
-    <h1>gel des avoirs</h1>
+    <h1>gel des avoir</h1>
     <div class="meta">Dernière mise à jour : <strong>{esc_date}</strong></div>
 
     <form method="get" action="/">
@@ -300,18 +404,46 @@ def render_detail_page(date_lisible: str, record_id: str, record: dict | None, b
 
 class GelHandler(BaseHTTPRequestHandler):
     date_lisible = ""
+    date_pub_pdf = ""
     items = []
     items_by_id = {}
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+
+        if parsed.path == "/pdf":
+            query = params.get("q", [""])[0].strip()
+            if not query:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"Parametre q manquant")
+                return
+
+            pdf_bytes, filename = build_no_result_pdf(
+                query=query,
+                date_pub_pdf=self.date_pub_pdf,
+                now=datetime.now(),
+            )
+            encoded_filename = quote(filename)
+            ascii_fallback = filename.encode("ascii", errors="ignore").decode("ascii") or "registre.pdf"
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_filename}',
+            )
+            self.send_header("Content-Length", str(len(pdf_bytes)))
+            self.end_headers()
+            self.wfile.write(pdf_bytes)
+            return
+
         if parsed.path != "/":
             self.send_response(404)
             self.end_headers()
             self.wfile.write(b"Not found")
             return
-
-        params = parse_qs(parsed.query)
 
         if "id" in params:
             record_id = params.get("id", [""])[0].strip()
@@ -336,8 +468,9 @@ class GelHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    date_lisible, items, items_by_id = load_registre(JSON_FILE)
+    date_lisible, date_pub_pdf, items, items_by_id = load_registre(JSON_FILE)
     GelHandler.date_lisible = date_lisible
+    GelHandler.date_pub_pdf = date_pub_pdf
     GelHandler.items = items
     GelHandler.items_by_id = items_by_id
 
