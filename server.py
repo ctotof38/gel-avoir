@@ -3,12 +3,29 @@
 import html
 import json
 import re
-from datetime import datetime
+import socket
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, time, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-JSON_FILE = Path(__file__).with_name("gel-des-avoirs.json")
+BASE_DIR = Path(__file__).resolve().parent
+JSON_FILE = BASE_DIR / "gel-des-avoirs.json"
+OLD_JSON_FILE = BASE_DIR / "gel-des-avoirs.json.old"
+CONFIG_FILE = BASE_DIR / "config.json"
+
+DOWNLOAD_URL = (
+    "https://gels-avoirs.dgtresor.gouv.fr/ApiPublic/api/v1/publication/"
+    "derniere-publication-fichier-json"
+)
+DEFAULT_CONFIG = {
+    "update_time": "07:00",
+    "timeout_seconds": 30,
+}
+
 HOST = "127.0.0.1"
 PORT = 8080
 
@@ -28,11 +45,59 @@ MOIS_FR = {
 }
 
 
+def load_or_create_config(path: Path) -> dict:
+    if not path.exists():
+        path.write_text(
+            json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return dict(DEFAULT_CONFIG)
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[Config] Lecture impossible de {path.name} ({exc}), valeurs par défaut utilisées.")
+        return dict(DEFAULT_CONFIG)
+
+    cfg = dict(DEFAULT_CONFIG)
+    if isinstance(raw, dict):
+        if isinstance(raw.get("update_time"), str):
+            cfg["update_time"] = raw["update_time"].strip()
+        try:
+            timeout_val = float(raw.get("timeout_seconds", DEFAULT_CONFIG["timeout_seconds"]))
+            if timeout_val > 0:
+                cfg["timeout_seconds"] = timeout_val
+        except (TypeError, ValueError):
+            pass
+    return cfg
+
+
+def parse_hhmm(value: str) -> time:
+    match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", value.strip())
+    if not match:
+        print(f"[Config] Format d'heure invalide '{value}', repli sur {DEFAULT_CONFIG['update_time']}.")
+        h, m = map(int, DEFAULT_CONFIG["update_time"].split(":"))
+        return time(hour=h, minute=m)
+    return time(hour=int(match.group(1)), minute=int(match.group(2)))
+
+
+def parse_iso_dt(date_str: str) -> datetime | None:
+    if not date_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(date_str.strip())
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 def format_date_fr(date_str: str) -> str:
     if not date_str:
         return "Date inconnue"
     try:
-        dt = datetime.fromisoformat(date_str)
+        dt = datetime.fromisoformat(date_str.strip())
         mois = MOIS_FR.get(dt.month, str(dt.month))
         return f"{dt.day} {mois} {dt.year} à {dt.strftime('%H:%M:%S')}"
     except ValueError:
@@ -43,7 +108,7 @@ def format_date_pdf(date_str: str) -> str:
     if not date_str:
         return "Date inconnue"
     try:
-        dt = datetime.fromisoformat(date_str)
+        dt = datetime.fromisoformat(date_str.strip())
         return dt.strftime("%d/%m/%Y à %Hh%M")
     except ValueError:
         return date_str
@@ -83,20 +148,33 @@ def format_detail_value(type_champ: str, val: dict) -> str:
     return " | ".join(parts)
 
 
-def load_registre(path: Path) -> tuple[str, str, list[dict], dict]:
-    with path.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+def extract_publication_date(data: dict) -> str:
+    if not isinstance(data, dict):
+        return ""
+    publications = data.get("Publications")
+    if not isinstance(publications, dict):
+        return ""
+    raw = publications.get("DatePublication")
+    return str(raw).strip() if raw is not None else ""
 
-    publications = data.get("Publications", {})
-    raw_date = publications.get("DatePublication", "")
-    date_lisible = format_date_fr(raw_date)
-    date_pub_pdf = format_date_pdf(raw_date)
-    details = publications.get("PublicationDetail", [])
+
+def build_state_from_data(data: dict) -> dict:
+    publications = data.get("Publications") if isinstance(data, dict) else {}
+    if not isinstance(publications, dict):
+        publications = {}
+
+    raw_date = str(publications.get("DatePublication") or "").strip()
+    parsed_dt = parse_iso_dt(raw_date)
+    details = publications.get("PublicationDetail") or []
+    if not isinstance(details, list):
+        details = []
 
     items = []
     items_by_id = {}
 
     for entry in details:
+        if not isinstance(entry, dict):
+            continue
         id_registre = str(entry.get("IdRegistre", "")).strip()
         nom = (entry.get("Nom") or "").strip()
         nature = str(entry.get("Nature") or "").strip()
@@ -107,8 +185,12 @@ def load_registre(path: Path) -> tuple[str, str, list[dict], dict]:
         detail_rows = []
 
         for detail in entry.get("RegistreDetail") or []:
+            if not isinstance(detail, dict):
+                continue
             type_champ = str(detail.get("TypeChamp") or "").strip()
             valeurs = detail.get("Valeur") or []
+            if not isinstance(valeurs, list):
+                continue
             formatted_entries = []
 
             for val in valeurs:
@@ -148,7 +230,59 @@ def load_registre(path: Path) -> tuple[str, str, list[dict], dict]:
         if id_registre:
             items_by_id[id_registre] = record
 
-    return date_lisible, date_pub_pdf, items, items_by_id
+    return {
+        "raw_date": raw_date,
+        "parsed_dt": parsed_dt,
+        "date_lisible": format_date_fr(raw_date),
+        "date_pub_pdf": format_date_pdf(raw_date),
+        "items": items,
+        "items_by_id": items_by_id,
+    }
+
+
+def load_state_from_file(path: Path) -> dict:
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    return build_state_from_data(data)
+
+
+def download_json_data(url: str, timeout_seconds: float) -> tuple[dict | None, bytes | None]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "fr-FR,en-US;q=0.9,en;q=0.8",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            if status != 200:
+                print(f"[MAJ] Réponse HTTP inattendue : {status}")
+                return None, None
+            payload = resp.read()
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, socket.timeout, OSError) as exc:
+        print(f"[MAJ] Échec du téléchargement : {exc}")
+        return None, None
+
+    if not payload:
+        print("[MAJ] Réponse vide reçue.")
+        return None, None
+
+    try:
+        text = payload.decode("utf-8")
+        data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"[MAJ] Fichier téléchargé invalide (JSON corrompu) : {exc}")
+        return None, None
+
+    if not isinstance(data, dict) or not isinstance(data.get("Publications"), dict):
+        print("[MAJ] Structure JSON inattendue (clé 'Publications' absente).")
+        return None, None
+
+    return data, payload
 
 
 def search_items(items: list[dict], query: str) -> list[dict]:
@@ -186,7 +320,7 @@ def pdf_escape_winansi(text: str) -> bytes:
     raw = text.encode("cp1252", errors="replace")
     out = bytearray()
     for b in raw:
-        if b in (0x28, 0x29, 0x5C):  # (, ), \
+        if b in (0x28, 0x29, 0x5C):
             out.append(0x5C)
         out.append(b)
     return bytes(out)
@@ -402,15 +536,34 @@ def render_detail_page(date_lisible: str, record_id: str, record: dict | None, b
 </html>"""
 
 
+class SharedState:
+    def __init__(self, initial_state: dict):
+        self._lock = threading.Lock()
+        self._state = initial_state
+
+    def get_snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "raw_date": self._state["raw_date"],
+                "parsed_dt": self._state["parsed_dt"],
+                "date_lisible": self._state["date_lisible"],
+                "date_pub_pdf": self._state["date_pub_pdf"],
+                "items": self._state["items"],
+                "items_by_id": self._state["items_by_id"],
+            }
+
+    def replace_state(self, new_state: dict) -> None:
+        with self._lock:
+            self._state = new_state
+
+
 class GelHandler(BaseHTTPRequestHandler):
-    date_lisible = ""
-    date_pub_pdf = ""
-    items = []
-    items_by_id = {}
+    shared_state: SharedState = None
 
     def do_GET(self):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
+        snap = self.shared_state.get_snapshot()
 
         if parsed.path == "/pdf":
             query = params.get("q", [""])[0].strip()
@@ -422,11 +575,13 @@ class GelHandler(BaseHTTPRequestHandler):
 
             pdf_bytes, filename = build_no_result_pdf(
                 query=query,
-                date_pub_pdf=self.date_pub_pdf,
+                date_pub_pdf=snap["date_pub_pdf"],
                 now=datetime.now(),
             )
             encoded_filename = quote(filename)
-            ascii_fallback = filename.encode("ascii", errors="ignore").decode("ascii") or "registre.pdf"
+            ascii_fallback = (
+                filename.encode("ascii", errors="ignore").decode("ascii") or "registre.pdf"
+            )
 
             self.send_response(200)
             self.send_header("Content-Type", "application/pdf")
@@ -448,13 +603,17 @@ class GelHandler(BaseHTTPRequestHandler):
         if "id" in params:
             record_id = params.get("id", [""])[0].strip()
             back_query = params.get("q", [""])[0]
-            record = self.items_by_id.get(record_id)
-            html_content = render_detail_page(self.date_lisible, record_id, record, back_query)
+            record = snap["items_by_id"].get(record_id)
+            html_content = render_detail_page(
+                snap["date_lisible"], record_id, record, back_query
+            )
         else:
             searched = "q" in params
             query = params.get("q", [""])[0]
-            results = search_items(self.items, query) if searched else []
-            html_content = render_search_page(self.date_lisible, query, results, searched)
+            results = search_items(snap["items"], query) if searched else []
+            html_content = render_search_page(
+                snap["date_lisible"], query, results, searched
+            )
 
         body = html_content.encode("utf-8")
         self.send_response(200)
@@ -467,12 +626,89 @@ class GelHandler(BaseHTTPRequestHandler):
         return
 
 
+def perform_update_check(shared_state: SharedState, timeout_seconds: float) -> None:
+    print(f"[MAJ] Vérification de la mise à jour depuis {DOWNLOAD_URL}...")
+    data, payload = download_json_data(DOWNLOAD_URL, timeout_seconds=timeout_seconds)
+    if data is None or payload is None:
+        return
+
+    new_raw_date = extract_publication_date(data)
+    new_dt = parse_iso_dt(new_raw_date)
+    if new_dt is None:
+        print(f"[MAJ] DatePublication absente ou illisible ('{new_raw_date}'), mise à jour ignorée.")
+        return
+
+    current_snap = shared_state.get_snapshot()
+    current_dt = current_snap["parsed_dt"]
+
+    if current_dt is not None and new_dt <= current_dt:
+        print(
+            f"[MAJ] Pas de nouvelle publication (actuelle : {current_snap['raw_date']}, "
+            f"distante : {new_raw_date})."
+        )
+        return
+
+    new_state = build_state_from_data(data)
+    tmp_file = BASE_DIR / "gel-des-avoirs.json.tmp"
+    tmp_file.write_bytes(payload)
+
+    if JSON_FILE.exists():
+        if OLD_JSON_FILE.exists():
+            OLD_JSON_FILE.unlink()
+        JSON_FILE.replace(OLD_JSON_FILE)
+
+    tmp_file.replace(JSON_FILE)
+    shared_state.replace_state(new_state)
+    print(
+        f"[MAJ] Nouveau fichier installé ({new_raw_date}). "
+        f"Ancien fichier archivé sous {OLD_JSON_FILE.name}."
+    )
+
+
+def compute_next_run(now: datetime, target_time: time) -> datetime:
+    candidate = datetime.combine(now.date(), target_time, tzinfo=now.tzinfo)
+    if candidate <= now:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        cfg = load_or_create_config(CONFIG_FILE)
+        target_time = parse_hhmm(cfg["update_time"])
+        timeout_seconds = float(cfg["timeout_seconds"])
+
+        now = datetime.now().astimezone()
+        next_run = compute_next_run(now, target_time)
+        wait_seconds = max(0.0, (next_run - now).total_seconds())
+        print(
+            f"[Planificateur] Prochaine vérification prévue le "
+            f"{next_run.strftime('%Y-%m-%d à %H:%M:%S')} (timeout : {timeout_seconds}s)."
+        )
+
+        if stop_event.wait(timeout=wait_seconds):
+            break
+
+        # Recharge la config juste avant l'exécution au cas où elle a été modifiée entre-temps
+        cfg = load_or_create_config(CONFIG_FILE)
+        perform_update_check(shared_state, timeout_seconds=float(cfg["timeout_seconds"]))
+
+
 def main():
-    date_lisible, date_pub_pdf, items, items_by_id = load_registre(JSON_FILE)
-    GelHandler.date_lisible = date_lisible
-    GelHandler.date_pub_pdf = date_pub_pdf
-    GelHandler.items = items
-    GelHandler.items_by_id = items_by_id
+    initial_state = load_state_from_file(JSON_FILE)
+    shared_state = SharedState(initial_state)
+    GelHandler.shared_state = shared_state
+
+    load_or_create_config(CONFIG_FILE)
+
+    stop_event = threading.Event()
+    worker = threading.Thread(
+        target=scheduler_loop,
+        args=(shared_state, stop_event),
+        name="daily-updater",
+        daemon=True,
+    )
+    worker.start()
 
     server = ThreadingHTTPServer((HOST, PORT), GelHandler)
     print(f"Serveur démarré sur http://{HOST}:{PORT} (fichier : {JSON_FILE.name})")
@@ -481,6 +717,7 @@ def main():
     except KeyboardInterrupt:
         print("\nArrêt du serveur.")
     finally:
+        stop_event.set()
         server.server_close()
 
 
