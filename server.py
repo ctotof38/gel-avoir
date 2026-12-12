@@ -24,7 +24,6 @@ DEFAULT_DOWNLOAD_URL = (
     "derniere-publication-fichier-json"
 )
 DEFAULT_PORT = 8080
-
 DEFAULT_CONFIG = {
     "update_time": "06:30",
     "timeout_seconds": 30,
@@ -112,13 +111,17 @@ def parse_iso_dt(date_str: str) -> datetime | None:
         return None
 
 
+def format_dt_fr(dt: datetime) -> str:
+    mois = MOIS_FR.get(dt.month, str(dt.month))
+    return f"{dt.day} {mois} {dt.year} à {dt.strftime('%H:%M:%S')}"
+
+
 def format_date_fr(date_str: str) -> str:
     if not date_str:
         return "Date inconnue"
     try:
         dt = datetime.fromisoformat(date_str.strip())
-        mois = MOIS_FR.get(dt.month, str(dt.month))
-        return f"{dt.day} {mois} {dt.year} à {dt.strftime('%H:%M:%S')}"
+        return format_dt_fr(dt)
     except ValueError:
         return date_str
 
@@ -177,7 +180,7 @@ def extract_publication_date(data: dict) -> str:
     return str(raw).strip() if raw is not None else ""
 
 
-def build_state_from_data(data: dict) -> dict:
+def build_state_from_data(data: dict, failed_attempt_str: str | None = None) -> dict:
     publications = data.get("Publications") if isinstance(data, dict) else {}
     if not isinstance(publications, dict):
         publications = {}
@@ -256,13 +259,14 @@ def build_state_from_data(data: dict) -> dict:
         "date_pub_pdf": format_date_pdf(raw_date),
         "items": items,
         "items_by_id": items_by_id,
+        "last_failed_attempt": failed_attempt_str,
     }
 
 
 def load_state_from_file(path: Path) -> dict:
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    return build_state_from_data(data)
+    return build_state_from_data(data, failed_attempt_str=None)
 
 
 def download_json_data(url: str, timeout_seconds: float) -> tuple[dict | None, bytes | None]:
@@ -417,6 +421,7 @@ def build_no_result_pdf(query: str, date_pub_pdf: str, now: datetime) -> tuple[b
 def page_styles() -> str:
     return """
         body { font-family: system-ui, sans-serif; max-width: 1120px; margin: 2rem auto; padding: 0 1rem; }
+        .alert-failed { color: #9b1c1c; background: #fdf2f2; border: 1px solid #f8b4b4; padding: 0.45rem 0.75rem; border-radius: 4px; margin-bottom: 1rem; }
         .meta { color: #555; margin-bottom: 1.5rem; }
         form { margin-bottom: 1.5rem; display: flex; gap: 0.5rem; }
         input[type="text"] { flex: 1; padding: 0.5rem; font-size: 1rem; }
@@ -431,10 +436,31 @@ def page_styles() -> str:
     """
 
 
-def render_search_page(date_lisible: str, query: str, results: list[dict], searched: bool) -> str:
-    esc_query = html.escape(query)
+def render_header_block(date_lisible: str, last_failed_attempt: str | None) -> str:
     esc_date = html.escape(date_lisible)
+    failed_line = ""
+    if last_failed_attempt:
+        failed_line = (
+            f'<div class="alert-failed">dernier téléchargement en échec : '
+            f"<strong>{html.escape(last_failed_attempt)}</strong></div>"
+        )
+    return f"""
+    <h1>gel des avoirs</h1>
+    {failed_line}
+    <div class="meta">Dernière mise à jour : <strong>{esc_date}</strong></div>
+    """
+
+
+def render_search_page(
+    date_lisible: str,
+    last_failed_attempt: str | None,
+    query: str,
+    results: list[dict],
+    searched: bool,
+) -> str:
+    esc_query = html.escape(query)
     encoded_q = quote(query)
+    header_block = render_header_block(date_lisible, last_failed_attempt)
 
     rows_html = []
     for r in results:
@@ -485,12 +511,11 @@ def render_search_page(date_lisible: str, query: str, results: list[dict], searc
 <html lang="fr">
 <head>
     <meta charset="utf-8">
-    <title>Gel des avoir</title>
+    <title>Gel des avoirs</title>
     <style>{page_styles()}</style>
 </head>
 <body>
-    <h1>gel des avoir</h1>
-    <div class="meta">Dernière mise à jour : <strong>{esc_date}</strong></div>
+    {header_block}
 
     <form method="get" action="/">
         <input type="text" name="q" value="{esc_query}" placeholder="Rechercher un nom, prénom ou alias..." autofocus>
@@ -502,10 +527,16 @@ def render_search_page(date_lisible: str, query: str, results: list[dict], searc
 </html>"""
 
 
-def render_detail_page(date_lisible: str, record_id: str, record: dict | None, back_query: str) -> str:
-    esc_date = html.escape(date_lisible)
+def render_detail_page(
+    date_lisible: str,
+    last_failed_attempt: str | None,
+    record_id: str,
+    record: dict | None,
+    back_query: str,
+) -> str:
     esc_id = html.escape(record_id)
     back_url = f"/?q={quote(back_query)}" if back_query != "" else "/"
+    header_block = render_header_block(date_lisible, last_failed_attempt)
 
     if record is None:
         detail_body = f"<p>Aucun enregistrement trouvé pour l'identifiant <strong>{esc_id}</strong>.</p>"
@@ -539,12 +570,11 @@ def render_detail_page(date_lisible: str, record_id: str, record: dict | None, b
 <html lang="fr">
 <head>
     <meta charset="utf-8">
-    <title>Détail #{esc_id} - Gel des avoir</title>
+    <title>Détail #{esc_id} - Gel des avoirs</title>
     <style>{page_styles()}</style>
 </head>
 <body>
-    <h1>gel des avoir</h1>
-    <div class="meta">Dernière mise à jour : <strong>{esc_date}</strong></div>
+    {header_block}
 
     <div class="toolbar">
         <a class="btn" href="{html.escape(back_url)}">← Retour aux résultats</a>
@@ -569,11 +599,20 @@ class SharedState:
                 "date_pub_pdf": self._state["date_pub_pdf"],
                 "items": self._state["items"],
                 "items_by_id": self._state["items_by_id"],
+                "last_failed_attempt": self._state.get("last_failed_attempt"),
             }
 
     def replace_state(self, new_state: dict) -> None:
         with self._lock:
             self._state = new_state
+
+    def set_failed_attempt(self, attempt_str: str) -> None:
+        with self._lock:
+            self._state["last_failed_attempt"] = attempt_str
+
+    def clear_failed_attempt(self) -> None:
+        with self._lock:
+            self._state["last_failed_attempt"] = None
 
 
 class GelHandler(BaseHTTPRequestHandler):
@@ -624,14 +663,22 @@ class GelHandler(BaseHTTPRequestHandler):
             back_query = params.get("q", [""])[0]
             record = snap["items_by_id"].get(record_id)
             html_content = render_detail_page(
-                snap["date_lisible"], record_id, record, back_query
+                snap["date_lisible"],
+                snap["last_failed_attempt"],
+                record_id,
+                record,
+                back_query,
             )
         else:
             searched = "q" in params
             query = params.get("q", [""])[0]
             results = search_items(snap["items"], query) if searched else []
             html_content = render_search_page(
-                snap["date_lisible"], query, results, searched
+                snap["date_lisible"],
+                snap["last_failed_attempt"],
+                query,
+                results,
+                searched,
             )
 
         body = html_content.encode("utf-8")
@@ -646,15 +693,20 @@ class GelHandler(BaseHTTPRequestHandler):
 
 
 def perform_update_check(shared_state: SharedState, download_url: str, timeout_seconds: float) -> None:
-    print(f"[MAJ] Vérification de la mise à jour depuis {download_url}...")
+    attempt_dt = datetime.now().astimezone()
+    attempt_str = format_dt_fr(attempt_dt)
+    print(f"[MAJ] Vérification de la mise à jour depuis {download_url} ({attempt_str})...")
+
     data, payload = download_json_data(download_url, timeout_seconds=timeout_seconds)
     if data is None or payload is None:
+        shared_state.set_failed_attempt(attempt_str)
         return
 
     new_raw_date = extract_publication_date(data)
     new_dt = parse_iso_dt(new_raw_date)
     if new_dt is None:
         print(f"[MAJ] DatePublication absente ou illisible ('{new_raw_date}'), mise à jour ignorée.")
+        shared_state.set_failed_attempt(attempt_str)
         return
 
     current_snap = shared_state.get_snapshot()
@@ -665,10 +717,11 @@ def perform_update_check(shared_state: SharedState, download_url: str, timeout_s
             f"[MAJ] Pas de nouvelle publication (actuelle : {current_snap['raw_date']}, "
             f"distante : {new_raw_date})."
         )
+        shared_state.clear_failed_attempt()
         return
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    new_state = build_state_from_data(data)
+    new_state = build_state_from_data(data, failed_attempt_str=None)
     TMP_JSON_FILE.write_bytes(payload)
 
     if JSON_FILE.exists():
@@ -748,3 +801,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
