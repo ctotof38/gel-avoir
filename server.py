@@ -17,13 +17,14 @@ JSON_FILE = BASE_DIR / "gel-des-avoirs.json"
 OLD_JSON_FILE = BASE_DIR / "gel-des-avoirs.json.old"
 CONFIG_FILE = BASE_DIR / "config.json"
 
-DOWNLOAD_URL = (
+DEFAULT_DOWNLOAD_URL = (
     "https://gels-avoirs.dgtresor.gouv.fr/ApiPublic/api/v1/publication/"
     "derniere-publication-fichier-json"
 )
 DEFAULT_CONFIG = {
-    "update_time": "07:00",
+    "update_time": "06:30",
     "timeout_seconds": 30,
+    "download_url": DEFAULT_DOWNLOAD_URL,
 }
 
 HOST = "127.0.0.1"
@@ -61,8 +62,10 @@ def load_or_create_config(path: Path) -> dict:
 
     cfg = dict(DEFAULT_CONFIG)
     if isinstance(raw, dict):
-        if isinstance(raw.get("update_time"), str):
+        if isinstance(raw.get("update_time"), str) and raw["update_time"].strip():
             cfg["update_time"] = raw["update_time"].strip()
+        if isinstance(raw.get("download_url"), str) and raw["download_url"].strip():
+            cfg["download_url"] = raw["download_url"].strip()
         try:
             timeout_val = float(raw.get("timeout_seconds", DEFAULT_CONFIG["timeout_seconds"]))
             if timeout_val > 0:
@@ -626,9 +629,9 @@ class GelHandler(BaseHTTPRequestHandler):
         return
 
 
-def perform_update_check(shared_state: SharedState, timeout_seconds: float) -> None:
-    print(f"[MAJ] Vérification de la mise à jour depuis {DOWNLOAD_URL}...")
-    data, payload = download_json_data(DOWNLOAD_URL, timeout_seconds=timeout_seconds)
+def perform_update_check(shared_state: SharedState, download_url: str, timeout_seconds: float) -> None:
+    print(f"[MAJ] Vérification de la mise à jour depuis {download_url}...")
+    data, payload = download_json_data(download_url, timeout_seconds=timeout_seconds)
     if data is None or payload is None:
         return
 
@@ -677,6 +680,7 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
         cfg = load_or_create_config(CONFIG_FILE)
         target_time = parse_hhmm(cfg["update_time"])
         timeout_seconds = float(cfg["timeout_seconds"])
+        download_url = str(cfg["download_url"])
 
         now = datetime.now().astimezone()
         next_run = compute_next_run(now, target_time)
@@ -689,9 +693,12 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
         if stop_event.wait(timeout=wait_seconds):
             break
 
-        # Recharge la config juste avant l'exécution au cas où elle a été modifiée entre-temps
         cfg = load_or_create_config(CONFIG_FILE)
-        perform_update_check(shared_state, timeout_seconds=float(cfg["timeout_seconds"]))
+        perform_update_check(
+            shared_state,
+            download_url=str(cfg["download_url"]),
+            timeout_seconds=float(cfg["timeout_seconds"]),
+        )
 
 
 def main():
@@ -723,3 +730,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
