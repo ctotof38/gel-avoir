@@ -5,6 +5,7 @@ import json
 import mimetypes
 import re
 import socket
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -22,115 +23,12 @@ OLD_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.old"
 TMP_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.tmp"
 CONFIG_FILE = BASE_DIR / "config.json"
 
-DEFAULT_DOWNLOAD_URL = (
-    "https://gels-avoirs.dgtresor.gouv.fr/ApiPublic/api/v1/publication/"
-    "derniere-publication-fichier-json"
-)
 DEFAULT_PORT = 8080
 DEFAULT_CONFIG = {
     "update_time": "06:30",
     "timeout_seconds": 30,
-    "download_url": DEFAULT_DOWNLOAD_URL,
     "port": DEFAULT_PORT,
 }
-
-DEFAULT_CSS = """body {
-    font-family: system-ui, sans-serif;
-    background-color: #f7f3eb;
-    color: #1f1f1f;
-    max-width: 1120px;
-    margin: 0 auto 2rem auto;
-    padding: 0 1rem 1rem 1rem;
-}
-
-.banner {
-    width: 100%;
-    height: 100px;
-    object-fit: cover;
-    display: block;
-    margin-bottom: 1.25rem;
-}
-
-.alert-failed {
-    color: #9b1c1c;
-    background: #fdf2f2;
-    border: 1px solid #f8b4b4;
-    padding: 0.45rem 0.75rem;
-    border-radius: 4px;
-    margin-bottom: 1rem;
-}
-
-.meta {
-    color: #555;
-    margin-bottom: 1.5rem;
-}
-
-form {
-    margin-bottom: 1.5rem;
-    display: flex;
-    gap: 0.5rem;
-}
-
-input[type="text"] {
-    flex: 1;
-    padding: 0.5rem;
-    font-size: 1rem;
-    background: #fffdf9;
-    border: 1px solid #c5bcae;
-    border-radius: 4px;
-}
-
-button, .btn {
-    display: inline-block;
-    padding: 0.45rem 0.9rem;
-    font-size: 0.95rem;
-    cursor: pointer;
-    text-decoration: none;
-    border: 1px solid #888;
-    background: #efeae0;
-    color: #111;
-    border-radius: 4px;
-}
-
-button:hover, .btn:hover {
-    background: #e4ddd0;
-}
-
-table {
-    width: 100%;
-    border-collapse: collapse;
-    margin-top: 1rem;
-    background: #fffdf9;
-}
-
-th, td {
-    border: 1px solid #d4ccc0;
-    padding: 0.5rem 0.75rem;
-    text-align: left;
-    vertical-align: top;
-    white-space: pre-line;
-}
-
-th {
-    background: #efeae0;
-    width: 22%;
-}
-
-thead th {
-    width: auto;
-}
-
-.toolbar {
-    margin-bottom: 1rem;
-}
-
-.no-result {
-    padding: 1rem;
-    border: 1px solid #d4ccc0;
-    background: #fffdf9;
-    border-radius: 4px;
-}
-"""
 
 HOST = "0.0.0.0"
 
@@ -150,9 +48,27 @@ MOIS_FR = {
 }
 
 
-def ensure_default_css(path: Path) -> None:
-    if not path.exists():
-        path.write_text(DEFAULT_CSS, encoding="utf-8")
+class StartupError(Exception):
+    pass
+
+
+def require_css_file(path: Path) -> None:
+    if not path.exists() or not path.is_file():
+        raise StartupError(
+            f"Erreur critique : le fichier CSS '{path}' est introuvable. "
+            "Créez ce fichier avant de démarrer le serveur."
+        )
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise StartupError(
+            f"Erreur critique : impossible de lire le fichier CSS '{path}' ({exc})."
+        ) from exc
+
+    if not content.strip():
+        raise StartupError(
+            f"Erreur critique : le fichier CSS '{path}' est vide."
+        )
 
 
 def parse_port(value) -> int:
@@ -166,33 +82,45 @@ def parse_port(value) -> int:
     return DEFAULT_PORT
 
 
-def load_or_create_config(path: Path) -> dict:
-    if not path.exists():
-        path.write_text(
-            json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+def load_config(path: Path) -> dict:
+    if not path.exists() or not path.is_file():
+        raise StartupError(
+            f"Erreur critique : le fichier de configuration '{path}' est introuvable. "
+            "Créez ce fichier avec au minimum la clé 'download_url'."
         )
-        return dict(DEFAULT_CONFIG)
 
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        print(f"[Config] Lecture impossible de {path.name} ({exc}), valeurs par défaut utilisées.")
-        return dict(DEFAULT_CONFIG)
+        raise StartupError(
+            f"Erreur critique : impossible de lire ou parser '{path}' ({exc})."
+        ) from exc
+
+    if not isinstance(raw, dict):
+        raise StartupError(
+            f"Erreur critique : le fichier '{path}' doit contenir un objet JSON."
+        )
+
+    download_url = raw.get("download_url")
+    if not isinstance(download_url, str) or not download_url.strip():
+        raise StartupError(
+            f"Erreur critique : la clé 'download_url' est absente ou vide dans '{path}'."
+        )
 
     cfg = dict(DEFAULT_CONFIG)
-    if isinstance(raw, dict):
-        if isinstance(raw.get("update_time"), str) and raw["update_time"].strip():
-            cfg["update_time"] = raw["update_time"].strip()
-        if isinstance(raw.get("download_url"), str) and raw["download_url"].strip():
-            cfg["download_url"] = raw["download_url"].strip()
-        try:
-            timeout_val = float(raw.get("timeout_seconds", DEFAULT_CONFIG["timeout_seconds"]))
-            if timeout_val > 0:
-                cfg["timeout_seconds"] = timeout_val
-        except (TypeError, ValueError):
-            pass
-        cfg["port"] = parse_port(raw.get("port", DEFAULT_PORT))
+    cfg["download_url"] = download_url.strip()
+
+    if isinstance(raw.get("update_time"), str) and raw["update_time"].strip():
+        cfg["update_time"] = raw["update_time"].strip()
+
+    try:
+        timeout_val = float(raw.get("timeout_seconds", DEFAULT_CONFIG["timeout_seconds"]))
+        if timeout_val > 0:
+            cfg["timeout_seconds"] = timeout_val
+    except (TypeError, ValueError):
+        pass
+
+    cfg["port"] = parse_port(raw.get("port", DEFAULT_PORT))
     return cfg
 
 
@@ -872,11 +800,29 @@ def compute_next_run(now: datetime, target_time: time) -> datetime:
 
 
 def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> None:
+    try:
+        cfg = load_config(CONFIG_FILE)
+    except StartupError as exc:
+        print(exc, file=sys.stderr)
+        stop_event.set()
+        return
+
+    perform_update_check(
+        shared_state,
+        download_url=str(cfg["download_url"]),
+        timeout_seconds=float(cfg["timeout_seconds"]),
+    )
+
     while not stop_event.is_set():
-        cfg = load_or_create_config(CONFIG_FILE)
+        try:
+            cfg = load_config(CONFIG_FILE)
+        except StartupError as exc:
+            print(f"[Planificateur] {exc}", file=sys.stderr)
+            stop_event.set()
+            return
+
         target_time = parse_hhmm(cfg["update_time"])
         timeout_seconds = float(cfg["timeout_seconds"])
-        download_url = str(cfg["download_url"])
 
         now = datetime.now().astimezone()
         next_run = compute_next_run(now, target_time)
@@ -889,7 +835,13 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
         if stop_event.wait(timeout=wait_seconds):
             break
 
-        cfg = load_or_create_config(CONFIG_FILE)
+        try:
+            cfg = load_config(CONFIG_FILE)
+        except StartupError as exc:
+            print(f"[Planificateur] {exc}", file=sys.stderr)
+            stop_event.set()
+            return
+
         perform_update_check(
             shared_state,
             download_url=str(cfg["download_url"]),
@@ -898,13 +850,17 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
 
 
 def main():
+    try:
+        require_css_file(CSS_FILE)
+        cfg = load_config(CONFIG_FILE)
+    except StartupError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-    ensure_default_css(CSS_FILE)
 
-    cfg = load_or_create_config(CONFIG_FILE)
     port = int(cfg["port"])
-
     initial_state = load_state_from_file(JSON_FILE)
     shared_state = SharedState(initial_state)
     GelHandler.shared_state = shared_state
