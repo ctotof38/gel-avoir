@@ -195,6 +195,16 @@ def format_dt_fr(dt: datetime) -> str:
     return f"{dt.day} {mois} {dt.year} à {dt.strftime('%H:%M:%S')}"
 
 
+def get_file_mtime_fr(path: Path) -> str:
+    try:
+        if not path.exists() or not path.is_file():
+            return "Date inconnue"
+        dt = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+        return format_dt_fr(dt)
+    except OSError:
+        return "Date inconnue"
+
+
 def format_date_fr(date_str: str) -> str:
     if not date_str:
         return "Date inconnue"
@@ -259,7 +269,11 @@ def extract_publication_date(data: dict) -> str:
     return str(raw).strip() if raw is not None else ""
 
 
-def build_state_from_data(data: dict, failed_attempt_str: str | None = None) -> dict:
+def build_state_from_data(
+    data: dict,
+    failed_attempt_str: str | None = None,
+    date_fichier_str: str | None = None,
+) -> dict:
     publications = data.get("Publications") if isinstance(data, dict) else {}
     if not isinstance(publications, dict):
         publications = {}
@@ -331,10 +345,15 @@ def build_state_from_data(data: dict, failed_attempt_str: str | None = None) -> 
         if id_registre:
             items_by_id[id_registre] = record
 
+    resolved_file_date = (
+        date_fichier_str if date_fichier_str is not None else get_file_mtime_fr(JSON_FILE)
+    )
+
     return {
         "raw_date": raw_date,
         "parsed_dt": parsed_dt,
         "date_lisible": format_date_fr(raw_date),
+        "date_fichier": resolved_file_date,
         "date_pub_pdf": format_date_pdf(raw_date),
         "items": items,
         "items_by_id": items_by_id,
@@ -345,7 +364,11 @@ def build_state_from_data(data: dict, failed_attempt_str: str | None = None) -> 
 def load_state_from_file(path: Path) -> dict:
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    return build_state_from_data(data, failed_attempt_str=None)
+    return build_state_from_data(
+        data,
+        failed_attempt_str=None,
+        date_fichier_str=get_file_mtime_fr(path),
+    )
 
 
 def download_json_data(url: str, timeout_seconds: float) -> tuple[dict | None, bytes | None]:
@@ -509,6 +532,7 @@ def format_failed_line(last_failed_attempt: str | None) -> str:
 def render_search_page(
     templates: dict[str, str],
     date_lisible: str,
+    date_fichier: str,
     last_failed_attempt: str | None,
     query: str,
     results: list[dict],
@@ -567,6 +591,7 @@ def render_search_page(
         templates["search"],
         {
             "failed_line": format_failed_line(last_failed_attempt),
+            "date_fichier": html.escape(date_fichier),
             "date_lisible": html.escape(date_lisible),
             "query": esc_query,
             "result_section": result_section,
@@ -577,6 +602,7 @@ def render_search_page(
 def render_detail_page(
     templates: dict[str, str],
     date_lisible: str,
+    date_fichier: str,
     last_failed_attempt: str | None,
     record_id: str,
     record: dict | None,
@@ -617,6 +643,7 @@ def render_detail_page(
         templates["detail"],
         {
             "failed_line": format_failed_line(last_failed_attempt),
+            "date_fichier": html.escape(date_fichier),
             "date_lisible": html.escape(date_lisible),
             "record_id": esc_id,
             "back_url": html.escape(back_url),
@@ -636,6 +663,7 @@ class SharedState:
                 "raw_date": self._state["raw_date"],
                 "parsed_dt": self._state["parsed_dt"],
                 "date_lisible": self._state["date_lisible"],
+                "date_fichier": self._state.get("date_fichier", "Date inconnue"),
                 "date_pub_pdf": self._state["date_pub_pdf"],
                 "items": self._state["items"],
                 "items_by_id": self._state["items_by_id"],
@@ -650,9 +678,10 @@ class SharedState:
         with self._lock:
             self._state["last_failed_attempt"] = attempt_str
 
-    def clear_failed_attempt(self) -> None:
+    def record_successful_download(self, date_fichier_str: str) -> None:
         with self._lock:
             self._state["last_failed_attempt"] = None
+            self._state["date_fichier"] = date_fichier_str
 
 
 class GelHandler(BaseHTTPRequestHandler):
@@ -744,6 +773,7 @@ class GelHandler(BaseHTTPRequestHandler):
             html_content = render_detail_page(
                 self.templates,
                 snap["date_lisible"],
+                snap["date_fichier"],
                 snap["last_failed_attempt"],
                 record_id,
                 record,
@@ -756,6 +786,7 @@ class GelHandler(BaseHTTPRequestHandler):
             html_content = render_search_page(
                 self.templates,
                 snap["date_lisible"],
+                snap["date_fichier"],
                 snap["last_failed_attempt"],
                 query,
                 results,
@@ -798,11 +829,12 @@ def perform_update_check(shared_state: SharedState, download_url: str, timeout_s
             f"[MAJ] Pas de nouvelle publication (actuelle : {current_snap['raw_date']}, "
             f"distante : {new_raw_date})."
         )
-        shared_state.clear_failed_attempt()
+        if JSON_FILE.exists():
+            os.utime(JSON_FILE, None)
+        shared_state.record_successful_download(get_file_mtime_fr(JSON_FILE))
         return
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    new_state = build_state_from_data(data, failed_attempt_str=None)
     TMP_JSON_FILE.write_bytes(payload)
 
     if JSON_FILE.exists():
@@ -811,6 +843,11 @@ def perform_update_check(shared_state: SharedState, download_url: str, timeout_s
         JSON_FILE.replace(OLD_JSON_FILE)
 
     TMP_JSON_FILE.replace(JSON_FILE)
+    new_state = build_state_from_data(
+        data,
+        failed_attempt_str=None,
+        date_fichier_str=get_file_mtime_fr(JSON_FILE),
+    )
     shared_state.replace_state(new_state)
     print(
         f"[MAJ] Nouveau fichier installé dans {JSON_FILE} ({new_raw_date}). "
@@ -1027,3 +1064,4 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+    
