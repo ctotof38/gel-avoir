@@ -22,11 +22,16 @@ from urllib.parse import parse_qs, quote, urlparse
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 IMAGES_DIR = BASE_DIR / "images"
+TEMPLATES_DIR = BASE_DIR / "templates"
 CSS_FILE = BASE_DIR / "style.css"
 JSON_FILE = DATA_DIR / "gel-des-avoirs.json"
 OLD_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.old"
 TMP_JSON_FILE = DATA_DIR / "gel-des-avoirs.json.tmp"
 CONFIG_FILE = BASE_DIR / "config.json"
+
+SEARCH_TEMPLATE_FILE = TEMPLATES_DIR / "search.html"
+NO_RESULT_TEMPLATE_FILE = TEMPLATES_DIR / "no_result.html"
+DETAIL_TEMPLATE_FILE = TEMPLATES_DIR / "detail.html"
 
 DEFAULT_PORT = 8080
 DEFAULT_CONFIG = {
@@ -74,6 +79,41 @@ def require_css_file(path: Path) -> None:
         raise StartupError(
             f"Erreur critique : le fichier CSS '{path}' est vide."
         )
+
+
+def load_template_file(path: Path) -> str:
+    if not path.exists() or not path.is_file():
+        raise StartupError(
+            f"Erreur critique : le modèle HTML '{path}' est introuvable. "
+            "Créez ce fichier avant de démarrer le serveur."
+        )
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise StartupError(
+            f"Erreur critique : impossible de lire le modèle HTML '{path}' ({exc})."
+        ) from exc
+
+    if not content.strip():
+        raise StartupError(
+            f"Erreur critique : le modèle HTML '{path}' est vide."
+        )
+    return content
+
+
+def load_all_templates() -> dict[str, str]:
+    return {
+        "search": load_template_file(SEARCH_TEMPLATE_FILE),
+        "no_result": load_template_file(NO_RESULT_TEMPLATE_FILE),
+        "detail": load_template_file(DETAIL_TEMPLATE_FILE),
+    }
+
+
+def render_template(template: str, replacements: dict[str, str]) -> str:
+    rendered = template
+    for key, val in replacements.items():
+        rendered = rendered.replace(f"{{{{{key}}}}}", val)
+    return rendered
 
 
 def parse_port(value) -> int:
@@ -457,23 +497,17 @@ def build_no_result_pdf(query: str, date_pub_pdf: str, now: datetime) -> tuple[b
     return bytes(pdf), filename
 
 
-def render_header_block(date_lisible: str, last_failed_attempt: str | None) -> str:
-    esc_date = html.escape(date_lisible)
-    failed_line = ""
-    if last_failed_attempt:
-        failed_line = (
-            f'<div class="alert-failed">dernier téléchargement en échec : '
-            f"<strong>{html.escape(last_failed_attempt)}</strong></div>"
-        )
-    return f"""
-    <img class="banner" src="/images/bandeau.jpg" alt="Surface gelée avec pièces de monnaie">
-    <h1>gel des avoirs</h1>
-    {failed_line}
-    <div class="meta">Dernière mise à jour : <strong>{esc_date}</strong></div>
-    """
+def format_failed_line(last_failed_attempt: str | None) -> str:
+    if not last_failed_attempt:
+        return ""
+    return (
+        f'<div class="alert-failed">dernier téléchargement en échec : '
+        f"<strong>{html.escape(last_failed_attempt)}</strong></div>"
+    )
 
 
 def render_search_page(
+    templates: dict[str, str],
     date_lisible: str,
     last_failed_attempt: str | None,
     query: str,
@@ -482,7 +516,6 @@ def render_search_page(
 ) -> str:
     esc_query = html.escape(query)
     encoded_q = quote(query)
-    header_block = render_header_block(date_lisible, last_failed_attempt)
 
     rows_html = []
     for r in results:
@@ -503,53 +536,46 @@ def render_search_page(
         result_section = "<p>Saisissez un terme dans le formulaire ci-dessus pour lancer une recherche.</p>"
     elif not results:
         pdf_url = f"/pdf?q={encoded_q}"
-        result_section = f"""
-        <div class="no-result">
-            <p>Aucun résultat trouvé pour « <strong>{esc_query}</strong> ».</p>
-            <p><a class="btn" href="{html.escape(pdf_url)}">Télécharger l'attestation PDF</a></p>
-        </div>
-        """
+        result_section = render_template(
+            templates["no_result"],
+            {
+                "query": esc_query,
+                "pdf_url": html.escape(pdf_url),
+            },
+        )
     else:
-        result_section = f"""
-        <p><strong>{len(results)}</strong> résultat(s) pour « <strong>{esc_query}</strong> » :</p>
-        <table>
-            <thead>
-                <tr>
-                    <th>ID</th>
-                    <th>Nature</th>
-                    <th>Nom</th>
-                    <th>Prénom</th>
-                    <th>Alias</th>
-                    <th>Date de naissance</th>
-                </tr>
-            </thead>
-            <tbody>
-                {"".join(rows_html)}
-            </tbody>
-        </table>
-        """
+        result_section = (
+            f"<p><strong>{len(results)}</strong> résultat(s) pour « <strong>{esc_query}</strong> » :</p>\n"
+            "        <table>\n"
+            "            <thead>\n"
+            "                <tr>\n"
+            "                    <th>ID</th>\n"
+            "                    <th>Nature</th>\n"
+            "                    <th>Nom</th>\n"
+            "                    <th>Prénom</th>\n"
+            "                    <th>Alias</th>\n"
+            "                    <th>Date de naissance</th>\n"
+            "                </tr>\n"
+            "            </thead>\n"
+            "            <tbody>\n"
+            f"                {''.join(rows_html)}\n"
+            "            </tbody>\n"
+            "        </table>"
+        )
 
-    return f"""<!DOCTYPE html>
-<html lang="fr">
-<head>
-    <meta charset="utf-8">
-    <title>Gel des avoirs</title>
-    <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-    {header_block}
-
-    <form method="get" action="/">
-        <input type="text" name="q" value="{esc_query}" placeholder="Rechercher un nom, prénom ou alias..." autofocus>
-        <button type="submit">Rechercher</button>
-    </form>
-
-    {result_section}
-</body>
-</html>"""
+    return render_template(
+        templates["search"],
+        {
+            "failed_line": format_failed_line(last_failed_attempt),
+            "date_lisible": html.escape(date_lisible),
+            "query": esc_query,
+            "result_section": result_section,
+        },
+    )
 
 
 def render_detail_page(
+    templates: dict[str, str],
     date_lisible: str,
     last_failed_attempt: str | None,
     record_id: str,
@@ -558,7 +584,6 @@ def render_detail_page(
 ) -> str:
     esc_id = html.escape(record_id)
     back_url = f"/?q={quote(back_query)}" if back_query != "" else "/"
-    header_block = render_header_block(date_lisible, last_failed_attempt)
 
     if record is None:
         detail_body = f"<p>Aucun enregistrement trouvé pour l'identifiant <strong>{esc_id}</strong>.</p>"
@@ -579,32 +604,25 @@ def render_detail_page(
             f"<tr><th>{html.escape(label)}</th><td>{html.escape(val)}</td></tr>"
             for label, val in rows
         )
-        detail_body = f"""
-        <h2>Détail de l'enregistrement #{esc_id}</h2>
-        <table>
-            <tbody>
-                {rows_html}
-            </tbody>
-        </table>
-        """
+        detail_body = (
+            f"<h2>Détail de l'enregistrement #{esc_id}</h2>\n"
+            "        <table>\n"
+            "            <tbody>\n"
+            f"                {rows_html}\n"
+            "            </tbody>\n"
+            "        </table>"
+        )
 
-    return f"""<!DOCTYPE html>
-<html lang="fr">
-<head>
-    <meta charset="utf-8">
-    <title>Détail #{esc_id} - Gel des avoirs</title>
-    <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-    {header_block}
-
-    <div class="toolbar">
-        <a class="btn" href="{html.escape(back_url)}">← Retour aux résultats</a>
-    </div>
-
-    {detail_body}
-</body>
-</html>"""
+    return render_template(
+        templates["detail"],
+        {
+            "failed_line": format_failed_line(last_failed_attempt),
+            "date_lisible": html.escape(date_lisible),
+            "record_id": esc_id,
+            "back_url": html.escape(back_url),
+            "detail_body": detail_body,
+        },
+    )
 
 
 class SharedState:
@@ -639,6 +657,7 @@ class SharedState:
 
 class GelHandler(BaseHTTPRequestHandler):
     shared_state: SharedState = None
+    templates: dict[str, str] = None
 
     def _send_file(self, file_path: Path, forced_content_type: str | None = None) -> None:
         try:
@@ -723,6 +742,7 @@ class GelHandler(BaseHTTPRequestHandler):
             back_query = params.get("q", [""])[0]
             record = snap["items_by_id"].get(record_id)
             html_content = render_detail_page(
+                self.templates,
                 snap["date_lisible"],
                 snap["last_failed_attempt"],
                 record_id,
@@ -734,6 +754,7 @@ class GelHandler(BaseHTTPRequestHandler):
             query = params.get("q", [""])[0]
             results = search_items(snap["items"], query) if searched else []
             html_content = render_search_page(
+                self.templates,
                 snap["date_lisible"],
                 snap["last_failed_attempt"],
                 query,
@@ -854,16 +875,41 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
         )
 
 
-def _watched_files_snapshot() -> dict[Path, float]:
-    watched = [Path(__file__).resolve(), CONFIG_FILE, CSS_FILE]
-    snap = {}
+def _watched_files_snapshot() -> dict[Path, int]:
+    watched = [
+        Path(__file__).resolve(),
+        CONFIG_FILE,
+        CSS_FILE,
+        SEARCH_TEMPLATE_FILE,
+        NO_RESULT_TEMPLATE_FILE,
+        DETAIL_TEMPLATE_FILE,
+    ]
+    if TEMPLATES_DIR.is_dir():
+        watched.extend(sorted(TEMPLATES_DIR.glob("*.html")))
+
+    snap: dict[Path, int] = {}
     for p in watched:
         try:
-            if p.exists() and p.is_file():
-                snap[p] = p.stat().st_mtime_ns
+            resolved = p.resolve()
+            if resolved.is_file():
+                snap[resolved] = resolved.stat().st_mtime_ns
         except OSError:
             pass
     return snap
+
+
+def _describe_changed_files(
+    previous: dict[Path, int], current: dict[Path, int]
+) -> list[str]:
+    changed: list[str] = []
+    all_paths = sorted(set(previous) | set(current), key=lambda x: str(x))
+    for p in all_paths:
+        if previous.get(p) != current.get(p):
+            try:
+                changed.append(str(p.relative_to(BASE_DIR)))
+            except ValueError:
+                changed.append(str(p))
+    return changed
 
 
 def _stop_child_process(proc: subprocess.Popen | None) -> None:
@@ -900,16 +946,21 @@ def run_with_reload(child_args: list[str]) -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    print("[Reload] Mode debug actif : surveillance de server.py, config.json et style.css.")
+    print(
+        "[Reload] Mode debug actif : surveillance de server.py, config.json, "
+        "style.css et templates/*.html."
+    )
     proc = start_child()
 
     try:
         while True:
-            time_mod.sleep(0.6)
+            time_mod.sleep(0.5)
             current_snapshot = _watched_files_snapshot()
             if current_snapshot != last_snapshot:
+                changed = _describe_changed_files(last_snapshot, current_snapshot)
                 last_snapshot = current_snapshot
-                print("[Reload] Changement détecté, redémarrage du serveur...")
+                changed_str = ", ".join(changed) if changed else "fichier modifié"
+                print(f"[Reload] Changement détecté ({changed_str}), redémarrage du serveur...")
                 _stop_child_process(proc)
                 proc = start_child()
     except KeyboardInterrupt:
@@ -922,6 +973,7 @@ def run_server() -> int:
     try:
         require_css_file(CSS_FILE)
         cfg = load_config(CONFIG_FILE)
+        templates = load_all_templates()
     except StartupError as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -933,6 +985,7 @@ def run_server() -> int:
     initial_state = load_state_from_file(JSON_FILE)
     shared_state = SharedState(initial_state)
     GelHandler.shared_state = shared_state
+    GelHandler.templates = templates
 
     stop_event = threading.Event()
     worker = threading.Thread(
@@ -960,7 +1013,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--reload",
         action="store_true",
-        help="Mode debug : redémarre automatiquement le serveur à chaque modification du script",
+        help="Mode debug : redémarre automatiquement le serveur à chaque modification",
     )
     return parser.parse_args(argv)
 
@@ -974,4 +1027,3 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
-

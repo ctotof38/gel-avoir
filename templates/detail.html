@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="utf-8">
+    <title>Détail #{{record_id}} - Gel des avoirs</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <img class="banner" src="/images/bandeau.jpg" alt="Surface gelée avec pièces de monnaie">
+    <h1>gel des avoirs</h1>
+    {{failed_line}}
+    <div class="meta">Dernière mise à jour : <strong>{{date_lisible}}</strong></div>
+
+    <div class="toolbar">
+        <a class="btn" href="{{back_url}}">← Retour aux résultats</a>
+    </div>
+
+    {{detail_body}}
+</body>
+</html>
