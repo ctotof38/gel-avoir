@@ -1,12 +1,17 @@
 #!/usr/bin/env python
 
+import argparse
 import html
 import json
 import mimetypes
+import os
 import re
+import signal
 import socket
+import subprocess
 import sys
 import threading
+import time as time_mod
 import urllib.error
 import urllib.request
 from datetime import datetime, time, timedelta, timezone
@@ -849,13 +854,77 @@ def scheduler_loop(shared_state: SharedState, stop_event: threading.Event) -> No
         )
 
 
-def main():
+def _watched_files_snapshot() -> dict[Path, float]:
+    watched = [Path(__file__).resolve(), CONFIG_FILE, CSS_FILE]
+    snap = {}
+    for p in watched:
+        try:
+            if p.exists() and p.is_file():
+                snap[p] = p.stat().st_mtime_ns
+        except OSError:
+            pass
+    return snap
+
+
+def _stop_child_process(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    except OSError:
+        pass
+
+
+def run_with_reload(child_args: list[str]) -> int:
+    script_path = str(Path(__file__).resolve())
+    cmd = [sys.executable, script_path, *child_args]
+    last_snapshot = _watched_files_snapshot()
+    proc: subprocess.Popen | None = None
+
+    def start_child() -> subprocess.Popen:
+        print(f"[Reload] Démarrage du serveur ({' '.join(cmd)})...")
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        return subprocess.Popen(cmd, env=env)
+
+    def handle_signal(signum, frame):
+        nonlocal proc
+        print(f"\n[Reload] Signal {signum} reçu, arrêt du superviseur...")
+        _stop_child_process(proc)
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    print("[Reload] Mode debug actif : surveillance de server.py, config.json et style.css.")
+    proc = start_child()
+
+    try:
+        while True:
+            time_mod.sleep(0.6)
+            current_snapshot = _watched_files_snapshot()
+            if current_snapshot != last_snapshot:
+                last_snapshot = current_snapshot
+                print("[Reload] Changement détecté, redémarrage du serveur...")
+                _stop_child_process(proc)
+                proc = start_child()
+    except KeyboardInterrupt:
+        print("\n[Reload] Arrêt demandé.")
+        _stop_child_process(proc)
+        return 0
+
+
+def run_server() -> int:
     try:
         require_css_file(CSS_FILE)
         cfg = load_config(CONFIG_FILE)
     except StartupError as exc:
         print(exc, file=sys.stderr)
-        sys.exit(1)
+        return 1
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
@@ -883,8 +952,26 @@ def main():
     finally:
         stop_event.set()
         server.server_close()
+    return 0
+
+
+def parse_cli_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Serveur local Registre national des gels d'avoirs")
+    parser.add_argument(
+        "--reload",
+        action="store_true",
+        help="Mode debug : redémarre automatiquement le serveur à chaque modification du script",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_cli_args(sys.argv[1:] if argv is None else argv)
+    if args.reload:
+        sys.exit(run_with_reload([]))
+    sys.exit(run_server())
 
 
 if __name__ == "__main__":
     main()
-    
+
